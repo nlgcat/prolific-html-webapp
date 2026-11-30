@@ -103,6 +103,21 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(self.client.post(url, data={"decision": "accept",
                                                      "consent_ack": required}).status_code, 303)
 
+    def test_repeated_consent_click_continues_to_the_task(self):
+        url = self.link()
+        self.client.get(url)
+        offered = self.client.get_cookie("session").value
+        self.assertEqual(self.client.post(url, data={"decision": "accept"}).status_code, 303)
+        repeat = self.client.post(url, data={"decision": "accept"}, follow_redirects=True)
+        self.assertEqual(repeat.status_code, 200)
+        self.assertIn(b'id="task_id"', repeat.data)
+        self.client.set_cookie("session", offered)
+        self.assertEqual(self.client.post(url, data={"decision": "accept"}).status_code, 303)
+        self.assertEqual(self.client.post(url, data={"decision": "decline"}).status_code, 403)
+        self.assertEqual(sum(t[-1] == "allocated" for t in self.main.dm.get_all_tasks()), 1)
+        other = self.main.app.test_client()
+        self.assertEqual(other.post(self.link("P2", "S2"), data={"decision": "accept"}).status_code, 403)
+
     def test_researcher_code_and_csv_rows(self):
         routes = ("/tasksallocated", "/row/0", "/abdn", "/results/unknown")
         for path in routes:
@@ -122,6 +137,16 @@ class StudyTest(unittest.TestCase):
                 self.assertIn(snippet, self.client.get(self.link()).data)
         with patch.object(self.main.dm, "allocate_task", return_value=None):
             self.assertEqual(self.client.get(self.link()).status_code, 409)
+
+    def test_raw_columns_skip_escaping_only_for_listed_columns(self):
+        import pandas as pd
+        markup, text = "<table><tr><td>3</td></tr></table>", "<b>not bold</b>"
+        rows = pd.DataFrame({"markup": [markup], "text": [text]})
+        Path("templates/interface.html").write_text("${markup} ${text}")
+        with patch.object(self.main, "df", rows), patch.object(self.main, "RAW_COLUMNS", {"markup"}):
+            page = self.client.get("/row/0?code=secret").data.decode()
+        self.assertIn(markup, page)
+        self.assertIn("&lt;b&gt;not bold&lt;/b&gt;", page)
 
     def test_submission_retries_and_failures(self):
         key = self.start()
@@ -236,6 +261,22 @@ class StudyTest(unittest.TestCase):
             db.execute("INSERT INTO tasks(id,task_number,status) VALUES ('new-item',2,'waiting')")
         self.assertEqual(self.client.post("/", json=payload).json, first.json)
         self.assertEqual(json.loads(Path(f"data/{key}/{key}.json").read_text()), payload)
+
+    def test_log_traces_each_participant_journey(self):
+        with self.assertLogs("study", "INFO") as logs:
+            key = self.start()
+            payload = dict(task_id=key, prolific_pid="P1", session_id="S1", score=2)
+            self.client.post("/", json=payload)
+            self.client.post("/", json=dict(payload, score=3))
+            with sqlite3.connect("database.db") as db:
+                db.execute("UPDATE tasks SET status='allocated', prolific_id='P2', time_allocated='2000-01-01' WHERE id <> ?", (key,))
+            self.main.expire()
+        self.assertLessEqual(self.main.scheduler.get_jobs()[0].trigger.interval.total_seconds(), 60)
+        lines = "\n".join(logs.output)
+        for expected in ("event=consent_shown pid=P1 session=S1", "event=consent_accept pid=P1 session=S1",
+                         f"event=task_shown pid=P1 session=S1 task_id={key}", f"event=submitted pid=P1 session=S1 task_id={key}",
+                         "event=refused status=409 method=POST path=/ pid=P1 session=S1", "event=expired freed="):
+            self.assertIn(expected, lines)
 
     def test_completion_with_more_tasks_and_legacy_retry(self):
         key = self.start()

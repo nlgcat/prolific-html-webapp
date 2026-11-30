@@ -22,7 +22,7 @@ cd my-study
 
 For example, a CSV with a column named `prompt` can supply the text for `<p>${prompt}</p>` in your questionnaire. A row containing `Choose a title for this image` will display that instruction. Use the column names and answer fields your own task needs.
 
-Use `${column_name}` in HTML text for CSV values and `${task_id}` for the assignment UUID. The app escapes substituted values for HTML text and adds hidden inputs with IDs `prolific_pid` and `session_id`. On submission, POST a JSON object to `/` containing `task_id`, `prolific_pid`, `session_id` and your answer fields. The interface defines which answers must be complete. Show the completion screen only after HTTP 200 and JSON `{"result":"OK"}`. The bundled questionnaire shows an inline message and a link labelled "Complete this submission on Prolific"; it does not open a popup or redirect automatically. Replace the placeholder completion URL in `showCompletion()` with your study's actual Prolific completion URL. If receipt is uncertain, retry the same payload.
+Use `${column_name}` in HTML text for CSV values and `${task_id}` for the assignment UUID. The app escapes substituted values for HTML text; columns listed in `RAW_COLUMNS` are inserted as HTML instead, for CSV cells that hold markup you prepared yourself, such as tables. The app also adds hidden inputs with IDs `prolific_pid` and `session_id`. On submission, POST a JSON object to `/` containing `task_id`, `prolific_pid`, `session_id` and your answer fields. The interface defines which answers must be complete. Show the completion screen only after HTTP 200 and JSON `{"result":"OK"}`. The bundled questionnaire shows an inline message and a link labelled "Complete this submission on Prolific"; it does not open a popup or redirect automatically. Replace the placeholder completion URL in `showCompletion()` with your study's actual Prolific completion URL. If receipt is uncertain, retry the same payload.
 
 Successful submission responses also contain `more_tasks_available`. When it is `false`, show the following inline warning on the completion screen, above the Prolific link. The bundled questionnaire includes this check. Add it to your own questionnaire's successful-save handler if you have replaced that template (`completionPanel` below is your completion screen's element).
 
@@ -77,9 +77,11 @@ EOF_ENV
 |---|---|
 | `PORT` | Local listening port. The default is `8101`. |
 | `SESSION_COOKIE_SECURE` | Leave unset for HTTP. Set to `1` for an HTTPS-only site. |
-| `MAX_TIME` | Assignment lifetime in seconds. Default `3600`. Cleanup runs periodically at this interval. |
+| `MAX_TIME` | Assignment lifetime in seconds. Default `3600`. Cleanup runs every minute and frees assignments older than this. |
+| `LOG_FILE` | Event log, one line per step of each participant (consent, task shown, no task, submitted, refused requests with status and reason, expiries, errors). Default `app.log`. |
 | `PROLIFIC_STUDY_ID` | Allowed Prolific study ID. Set it to the current draft or posting so links from other postings are rejected. |
 | `LAB_ADMIN_CODE` | Private code for researcher URLs. Without a configured code those routes return 404. |
+| `RAW_COLUMNS` | Comma-separated CSV columns inserted as HTML without escaping. Leave unset unless a column holds markup you wrote or checked; the app refuses to start if a listed column is missing. |
 | `FLASK_SECRET_KEY` | Required signing key for consent sessions. Keep it private and stable across restarts. |
 | `NO_TASKS_COMPLETION_CODE` | Set to the Prolific completion code for a participant's first visit with no eligible tasks. Use a code configured for that outcome in the current Prolific posting. |
 | `NO_TASKS_RECEIPTS_DB` | SQLite file recording these one-time codes. Defaults to `database.db`. Set an absolute path shared by all batch directories to enforce one code per participant across those batches. |
@@ -173,7 +175,7 @@ SQLite stores results in `database.db`. The app also writes `data/<task_id>/<tas
 ```bash
 umask 077
 sqlite3 -readonly database.db 'SELECT status,count(*) FROM tasks GROUP BY status;'
-sqlite3 -readonly -header -csv database.db \
+sqlite3 -readonly -csv -header database.db \
   "SELECT t.task_number,t.id AS task_id,t.prolific_id,t.session_id,r.json_string AS answers FROM tasks t JOIN results r ON r.id=t.id WHERE t.status='completed';" > responses.csv
 sqlite3 database.db ".backup 'study-backup.db'"
 sqlite3 -readonly study-backup.db 'PRAGMA integrity_check; SELECT count(*) FROM results;'

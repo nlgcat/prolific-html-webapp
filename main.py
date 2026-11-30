@@ -1,7 +1,9 @@
 """Serve one lab's Prolific experiment from its working directory."""
 import hmac
 import json
+import logging
 import os
+import time
 import re
 import sqlite3
 import tempfile
@@ -15,10 +17,22 @@ from urllib.parse import urlencode
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, abort, redirect, render_template_string, request, session
+from werkzeug.exceptions import HTTPException
 
 import DataManager as dm
 
 MAX_TIME = int(os.environ.get("MAX_TIME", "3600"))
+logging.Formatter.converter = time.gmtime
+logging.basicConfig(filename=os.environ.get("LOG_FILE", "app.log"), level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
+log = logging.getLogger("study")
+
+
+def event(name, level=logging.INFO, **fields):
+    log.log(level, " ".join([f"event={name}"] + [f"{k}={v}" for k, v in fields.items()]))
+
+
 df = pd.read_csv('data.csv')
 app = Flask(__name__)
 app.config.update(SECRET_KEY=os.environ["FLASK_SECRET_KEY"], SESSION_COOKIE_HTTPONLY=True,
@@ -26,6 +40,9 @@ app.config.update(SECRET_KEY=os.environ["FLASK_SECRET_KEY"], SESSION_COOKIE_HTTP
                   SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1")
 if not app.secret_key:
     raise RuntimeError("Set a nonempty FLASK_SECRET_KEY for this lab.")
+RAW_COLUMNS = {c.strip() for c in os.environ.get("RAW_COLUMNS", "").split(",") if c.strip()}
+if RAW_COLUMNS - set(df.columns):
+    raise RuntimeError(f"RAW_COLUMNS not in data.csv: {sorted(RAW_COLUMNS - set(df.columns))}")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TOKEN = re.compile(r"\$\{([\w.-]+)\}")
 
@@ -54,6 +71,14 @@ def researcher_only(view):
     return protected
 
 
+@app.errorhandler(HTTPException)
+def refused(error):
+    participant = session.get("consented") or session.get("offered") or [request.args.get("PROLIFIC_PID", ""), request.args.get("SESSION_ID", "")]
+    event("refused", logging.WARNING, status=error.code, method=request.method, path=request.path,
+          pid=participant[0], session=participant[1], reason=repr(error.description))
+    return error
+
+
 @app.after_request
 def private_response(response):
     response.headers["Cache-Control"] = "no-store"
@@ -68,8 +93,11 @@ def task_page(row_index, task_id, participant=None):
     template = render_template_string(Path('templates/interface.html').read_text())
     values = df.iloc[row_index].to_dict()
     values["task_id"] = task_id
-    page = TOKEN.sub(lambda m: escape(str(values[m[1]]), quote=True)
-                     if m[1] in values else m[0], template)
+    def fill(m):
+        if m[1] not in values:
+            return m[0]
+        return str(values[m[1]]) if m[1] in RAW_COLUMNS else escape(str(values[m[1]]), quote=True)
+    page = TOKEN.sub(fill, template)
     if participant:
         pid, sid, _ = participant
         page += (f'<input type="hidden" id="prolific_pid" value="{escape(pid)}">'
@@ -89,6 +117,8 @@ def study():
         abort(400, "This link belongs to a different study.")
     participant = [pid, sid, study_id]
     if request.method == "POST":
+        if session.get("consented") == participant and request.form.get("decision") == "accept":
+            return redirect(request.full_path, code=303)
         if session.get("offered") != participant:
             abort(403, "Please reopen the consent form using your Prolific link.")
         decision = request.form.get("decision")
@@ -99,6 +129,7 @@ def study():
             if not offered.issubset(request.form.getlist("consent_ack")):
                 abort(400, "Please return to the form to review each consent statement.")
         session.clear()
+        event("consent_" + decision, pid=pid, session=sid)
         if decision == "decline":
             return "You have declined to participate. You can now return the study on Prolific."
         session["consented"] = participant
@@ -114,6 +145,7 @@ def study():
         checks = ConsentAcknowledgements()
         checks.feed(page)
         session["consent_ack"] = checks.values
+        event("consent_shown", pid=pid, session=sid, study=study_id)
         return page
     try:
         receipts_db = os.environ.get("NO_TASKS_RECEIPTS_DB", "database.db")
@@ -131,12 +163,14 @@ def study():
             completion_url = None
             if code:
                 completion_url = "https://app.prolific.co/submissions/complete?" + urlencode({"cc": code})
+            event("no_task", pid=pid, session=sid, code_issued=bool(code), repeat=bool(issued_code))
             # Resolve templates from the active study directory, like the questionnaire.
             return render_template_string(page, code=code, completion_url=completion_url), 200 if code else 409
     except (sqlite3.Error, OSError):
-        app.logger.exception("Task allocation failed")
+        log.exception("event=allocation_failed pid=%s session=%s", pid, sid)
         abort(503, "Unable to open the task. Please try again.")
     task_id, task_number = task
+    event("task_shown", pid=pid, session=sid, task_id=task_id, task_number=task_number)
     return task_page(task_number - 1, task_id, participant)
 
 
@@ -172,8 +206,10 @@ def index():
                 Path(tmp.name).unlink(missing_ok=True)
         more_tasks_available = dm.completion_has_more_tasks(task_id)
     except (OSError, sqlite3.Error):
-        app.logger.exception("Saving the submission failed")
+        log.exception("event=save_failed task_id=%s pid=%s", task_id, participant[0])
         return {"result": "Unable to confirm save. Retry with the same answers."}, 503
+    event("submitted", pid=participant[0], session=participant[1], task_id=task_id,
+          more_tasks=more_tasks_available)
     return {"result": "OK", "more_tasks_available": more_tasks_available}
 
 
@@ -206,7 +242,13 @@ def check_abandonment():
 
 
 scheduler = BackgroundScheduler()
-scheduler.add_job(dm.expire_tasks, "interval", seconds=MAX_TIME, args=[MAX_TIME])
+def expire():
+    freed = dm.expire_tasks(MAX_TIME)
+    if freed:
+        event("expired", freed=freed, max_time=MAX_TIME)
+
+
+scheduler.add_job(expire, "interval", seconds=min(60, MAX_TIME))
 scheduler.start()
 
 if __name__ == "__main__":
