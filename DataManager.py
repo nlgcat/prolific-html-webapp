@@ -42,10 +42,10 @@ def allocate_task(prolific_id, session_id):
 
 def expire_tasks(time_limit=3600):
     with closing(create_connection()) as conn, conn:
-        conn.execute("""UPDATE tasks SET status='waiting', prolific_id=NULL,
+        return conn.execute("""UPDATE tasks SET status='waiting', prolific_id=NULL,
                         time_allocated=NULL, session_id=NULL WHERE status='allocated'
                         AND julianday(time_allocated) <= julianday('now') - ? / 86400.0""",
-                     (time_limit,))
+                            (time_limit,)).rowcount
 
 
 def complete_task(task_id, answers, prolific_id, session_id):
